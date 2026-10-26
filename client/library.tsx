@@ -239,6 +239,38 @@ function Importer({ colors: c, compact, hostId, hostLabel, onClose, onImported }
   </ScrollView>;
 }
 
+function ChapterDirectory({ chapters, page, colors: c, compact, onSelect }: { chapters: { title: string; page: number }[]; page: number; colors: Colors; compact: boolean; onSelect: (page: number) => void }) {
+  const [filter, setFilter] = useState("");
+  const scroll = useRef<ScrollView>(null);
+  const geometry = useRef({ content: 0, viewport: 0, chapter: null as { y: number; height: number } | null, positioned: false });
+  const currentChapter = chapters.find((chapter, index) => page >= chapter.page && page < (chapters[index + 1]?.page ?? Infinity));
+  const revealCurrentChapter = () => {
+    const { content, viewport, chapter, positioned } = geometry.current;
+    if (positioned || !scroll.current || !chapter || viewport <= 0 || content < chapter.y + chapter.height) return;
+    const y = Math.max(0, Math.min(chapter.y - (viewport - chapter.height) / 2, content - viewport));
+    scroll.current.scrollTo({ y, animated: false });
+    geometry.current.positioned = true;
+  };
+  return <View style={{ width: compact ? "100%" : 260, borderRightWidth: compact ? 0 : 1, borderColor: c.border, padding: 14, gap: 12 }}>
+    <Text style={{ color: c.foreground, fontSize: 17, fontWeight: "600" }}>章节目录</Text><View style={{ flexDirection: "row" }}><Field colors={c} label="搜索章节" placeholder="搜索章节" value={filter} onChangeText={value => {
+      geometry.current.positioned = true;
+      setFilter(value);
+    }} /></View>
+    <ScrollView ref={scroll} style={{ flex: 1 }} contentContainerStyle={{ gap: 4 }}
+      onLayout={event => { geometry.current.viewport = event.nativeEvent.layout.height; revealCurrentChapter(); }}
+      onContentSizeChange={(_, height) => { geometry.current.content = height; revealCurrentChapter(); }}>
+      {chapters.filter(chapter => chapter.title.toLowerCase().includes(filter.toLowerCase())).map(chapter => {
+        const current = chapter.page === currentChapter?.page;
+        return <Pressable key={chapter.page} accessibilityRole="button" accessibilityLabel={`跳转章节 ${chapter.title}`} accessibilityState={{ selected: current }} onPress={() => onSelect(chapter.page)}
+          onLayout={current ? event => { geometry.current.chapter = event.nativeEvent.layout; revealCurrentChapter(); } : undefined}
+          style={({ pressed }) => ({ padding: 12, gap: 5, borderRadius: 5, backgroundColor: pressed || current ? c.surface2 : c.surface0 })}>
+          <Text style={{ color: c.foreground, fontSize: 14, lineHeight: 22 }}>{chapter.title}</Text><Text style={{ color: c.foregroundMuted, fontSize: 11 }}>第 {chapter.page + 1} 页</Text>
+        </Pressable>;
+      })}
+    </ScrollView>
+  </View>;
+}
+
 function Reader({ book, initialPreferences, colors: c, compact, onExit }: { book: Book; initialPreferences: Preferences; colors: Colors; compact: boolean; onExit: () => void }) {
   const getPage = useRpc(readPage);
   const save = useRpc(savePosition);
@@ -247,7 +279,6 @@ function Reader({ book, initialPreferences, colors: c, compact, onExit }: { book
   const [prefs, setPrefs] = useState(initialPreferences);
   const [toc, setToc] = useState(false);
   const [settings, setSettings] = useState(false);
-  const [chapterFilter, setChapterFilter] = useState("");
   const [jump, setJump] = useState("");
   const [saveState, setSaveState] = useState("进度已保存");
   const [error, setError] = useState<unknown>(null);
@@ -310,15 +341,7 @@ function Reader({ book, initialPreferences, colors: c, compact, onExit }: { book
     </View>}
     {!!error && <View style={{ padding: 12 }}><ErrorMessage error={error} colors={c} /><Button colors={c} onPress={() => { setError(null); if (saveState === "进度保存失败") void persist(); }}>{saveState === "进度保存失败" ? "重试保存进度" : "关闭提示"}</Button></View>}
     <View style={{ flex: 1, flexDirection: "row", minHeight: 0 }}>
-      {toc && <View style={{ width: compact ? "100%" : 260, borderRightWidth: compact ? 0 : 1, borderColor: c.border, padding: 14, gap: 12 }}>
-        <Text style={{ color: c.foreground, fontSize: 17, fontWeight: "600" }}>章节目录</Text><View style={{ flexDirection: "row" }}><Field colors={c} label="搜索章节" placeholder="搜索章节" value={chapterFilter} onChangeText={setChapterFilter} /></View>
-        <ScrollView style={{ flex: 1 }} contentContainerStyle={{ gap: 4 }}>
-          {pageData.data?.chapters.filter(chapter => chapter.title.toLowerCase().includes(chapterFilter.toLowerCase())).map(chapter => <Pressable key={chapter.page} accessibilityRole="button" accessibilityLabel={`跳转章节 ${chapter.title}`} onPress={() => { go(chapter.page); setToc(false); }}
-            style={({ pressed }) => ({ padding: 12, gap: 5, borderRadius: 5, backgroundColor: pressed || page >= chapter.page && page < (pageData.data!.chapters.find(next => next.page > chapter.page)?.page ?? book.pageCount) ? c.surface2 : c.surface0 })}>
-            <Text style={{ color: c.foreground, fontSize: 14, lineHeight: 22 }}>{chapter.title}</Text><Text style={{ color: c.foregroundMuted, fontSize: 11 }}>第 {chapter.page + 1} 页</Text>
-          </Pressable>)}
-        </ScrollView>
-      </View>}
+      {toc && <ChapterDirectory chapters={pageData.data?.chapters ?? []} page={page} colors={c} compact={compact} onSelect={go} />}
       {!(compact && toc) && <View style={{ flex: 1, minWidth: 0 }}>
         {pageData.isPending && <Text style={{ color: c.foregroundMuted, padding: 28 }}>正在打开正文…</Text>}
         {!!pageData.error && <View style={{ padding: 24, gap: 12 }}><ErrorMessage error={pageData.error} colors={c} /><Button colors={c} onPress={() => { void pageData.refetch(); }}>重新加载正文</Button></View>}
