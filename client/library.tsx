@@ -1,70 +1,107 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
-import { View, Text, Pressable, ScrollView, TextInput, Platform, type TextStyle } from "react-native";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { View, Text, Pressable, ScrollView, Platform } from "react-native";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useRpc, type PluginHostProps, type PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
-import type { PluginTheme } from "@getpaseo/plugin";
-import { listBooks, browseFiles, importBook, startUpload, appendUpload, finishUpload, cancelUpload, MAX_BOOK_BYTES, UPLOAD_CHUNK_BYTES, readPage, savePosition, savePreferences, type Book, type Preferences, type Position, type Encoding } from "../shared/library";
+import { listBooks, browseFiles, importBook, startUpload, appendUpload, finishUpload, cancelUpload, MAX_BOOK_BYTES, UPLOAD_CHUNK_BYTES, downloadTxt, type Book, type Encoding } from "../shared/library";
+import { Button, ErrorMessage, Field, percent, message, type Colors } from "./ui";
+import { cacheTxt, cachedBooks, removeCached, persistent } from "./cache";
+import { localPreferences, rememberPreferences, type ProgressQueue } from "./progress";
+import { Reader } from "./reader";
 import { supportsFileSelection, selectBookFile, type SelectedBookFile, type FileSelection } from "./web";
 
-type Colors = PluginTheme["colors"];
-const message = (error: unknown) => (error instanceof Error ? error.message : String(error)).replace(/^Request failed:\s*/, "").replace(/\s+requestType=.*$/, "");
-const percent = (book: Book) => Math.min(100, Math.round((book.position.page + book.position.offset) / Math.max(book.pageCount, 1) * 100));
-
-function Button({ children, onPress, colors: c, primary = false, disabled = false, label }: { children: ReactNode; onPress: () => void; colors: Colors; primary?: boolean; disabled?: boolean; label?: string }) {
-  return <Pressable accessibilityRole="button" accessibilityLabel={label} accessibilityState={{ disabled }} disabled={disabled} onPress={onPress}
-    style={({ pressed }) => ({ paddingHorizontal: 14, paddingVertical: 10, minHeight: 40, justifyContent: "center", borderRadius: 7,
-      backgroundColor: primary ? c.accent : pressed ? c.surface2 : c.surface1, borderWidth: primary ? 0 : 1, borderColor: c.border, opacity: disabled ? 0.4 : pressed ? 0.8 : 1 })}>
-    <Text style={{ color: primary ? c.accentForeground : c.foreground, fontSize: 14, fontWeight: "500", textAlign: "center" }}>{children}</Text>
-  </Pressable>;
-}
-
-function ErrorMessage({ error, colors: c }: { error: unknown; colors: Colors }) {
-  if (!error) return null;
-  return <View accessibilityRole="alert" style={{ padding: 14, borderWidth: 1, borderColor: c.statusDanger, borderRadius: 6 }}>
-    <Text selectable style={{ color: c.statusDanger, fontSize: 14, lineHeight: 22 }}>{message(error)}</Text>
-  </View>;
-}
-
-function Field({ value, onChangeText, placeholder, colors: c, label, onSubmit }: { value: string; onChangeText: (text: string) => void; placeholder: string; colors: Colors; label: string; onSubmit?: () => void }) {
-  return <TextInput accessibilityLabel={label} value={value} onChangeText={onChangeText} placeholder={placeholder} placeholderTextColor={c.foregroundMuted}
-    autoCapitalize="none" autoCorrect={false} onSubmitEditing={onSubmit} style={{ minWidth: 80, minHeight: 42, paddingHorizontal: 12, paddingVertical: 10, borderWidth: 1, borderColor: c.border, borderRadius: 7, color: c.foreground, backgroundColor: c.surface0, fontSize: 14, flex: 1 }} />;
-}
-
-export function LibraryPanel(props: PluginWorkspacePanelProps) {
+export function LibraryPanel(props: PluginWorkspacePanelProps & { queue: ProgressQueue }) {
   return <Library key={props.host.id} {...props} layout={{ ...props.layout, compact: true }} />;
 }
 
-function Library({ theme, host, layout }: PluginHostProps) {
+function Library({ theme, host, layout, queue }: PluginHostProps & { queue: ProgressQueue }) {
   const c = theme.colors;
   const rpc = useRpc(listBooks);
   const queryClient = useQueryClient();
-  const library = useQuery({ queryKey: ["novels", host.id], queryFn: () => rpc({}), refetchOnWindowFocus: true });
+  useSyncExternalStore(queue.subscribe, queue.snapshot);
+  const download = useRpc(downloadTxt);
+  const offline = useQuery({ queryKey: ["novel-cache", host.id], queryFn: () => cachedBooks(host.id), networkMode: "always", retry: false });
+  const library = useQuery({
+    queryKey: ["novels", host.id], queryFn: () => rpc({}), retry: false,
+    refetchOnWindowFocus: true, refetchInterval: query => query.state.error ? 15000 : false,
+  });
+  useEffect(() => {
+    if (library.data) rememberPreferences(host.id, library.data.preferences);
+  }, [host.id, library.data]);
+  const [transfer, setTransfer] = useState<{ id: string; label: string }>();
   const [reading, setReading] = useState<Book | null>(null);
+  const [opening, setOpening] = useState<Book | null>(null);
   const [importing, setImporting] = useState(false);
   const [query, setQuery] = useState("");
   const [notice, setNotice] = useState("");
   const spacing = layout.compact ? 16 : 32;
-  if (reading && library.data) return <Reader key={reading.id} book={reading} initialPreferences={library.data.preferences} colors={c} compact={layout.compact} onExit={() => { setReading(null); void queryClient.invalidateQueries({ queryKey: ["novels", host.id] }); }} />;
+  const cached = new Map((offline.data ?? []).map(book => [book.id, book]));
+  // Another device can turn pages while this shelf stays mounted. Refresh
+  // the position before opening, even if the text itself is cached locally.
+  const refresh = library.refetch;
+  const unavailable = library.isPaused || !!library.error;
+  const openingCached = !!opening && cached.has(opening.id);
+  useEffect(() => {
+    if (!opening) return;
+    let finished = false;
+    const show = (books?: Book[]) => {
+      if (finished) return;
+      finished = true;
+      const current = queue.current(books?.find(b => b.id === opening.id) ?? opening);
+      if (openingCached && current.lastReadAt > 0) queue.remember(current);
+      setReading(current);
+      setOpening(null);
+    };
+    if (unavailable || queue.entry(opening.id)?.pending) {
+      show();
+      return;
+    }
+    // Bound the wait if the daemon stops responding without disconnecting.
+    const timer = setTimeout(show, 800);
+    void refresh({ cancelRefetch: false }).then(result => show(result.data?.books), () => show());
+    return () => { finished = true; clearTimeout(timer); };
+  }, [opening, openingCached, refresh, queue, unavailable]);
+  async function toggleCache(book: Book) {
+    const id = book.id;
+    setNotice("");
+    setTransfer({ id, label: "处理中…" });
+    try {
+      if (cached.has(id)) await removeCached(host.id, id);
+      else await cacheTxt(host.id, book, download, n => setTransfer({ id, label: `缓存 ${n}%` }));
+      await offline.refetch();
+      queryClient.removeQueries({ queryKey: ["novel-page", host.id, id], type: "inactive" });
+    } catch (error) { setNotice(`《${book.title}》缓存操作失败：${message(error)}`); }
+    finally { setTransfer(undefined); }
+  }
+  if (reading) return <Reader key={reading.id} book={reading} host={host.id} queue={queue} cached={cached.has(reading.id)}
+    initialPreferences={library.data?.preferences ?? localPreferences(host.id)} colors={c}
+    onExit={() => { setReading(null); void queryClient.invalidateQueries({ queryKey: ["novels", host.id] }); }} />;
   if (importing) return <Importer colors={c} compact={layout.compact} hostId={host.id} hostLabel={host.label} onClose={() => setImporting(false)} onImported={(book, duplicate) => {
     setImporting(false); setNotice(duplicate ? `《${book.title}》已在书架中，保留了原来的阅读进度。` : `《${book.title}》已加入书架。`); void library.refetch();
   }} />;
-  const books = library.data?.books ?? [];
+  const merged = new Map(cached);
+  library.data?.books.forEach(book => merged.set(book.id, book));
+  const books = [...merged.values()].map(book => queue.current(book))
+    .sort((a, b) => (queue.readTime(b) || b.addedAt) - (queue.readTime(a) || a.addedAt));
   const visible = books.filter(book => `${book.title} ${book.author} ${book.filename}`.toLocaleLowerCase().includes(query.toLocaleLowerCase()));
-  const latest = books.find(book => book.lastReadAt > 0);
+  const latest = books.filter(book => queue.readTime(book) > 0 && (!library.error || cached.has(book.id)))
+    .sort((a, b) => queue.readTime(b) - queue.readTime(a))[0];
   return <ScrollView style={{ flex: 1, backgroundColor: c.surface0 }} contentContainerStyle={{ padding: spacing, width: "100%", maxWidth: 1000, alignSelf: "center", gap: 22 }}>
     <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 16 }}>
       <View style={{ gap: 6, flex: 1 }}><Text style={{ color: c.foreground, fontSize: 27, fontWeight: "600" }}>书架</Text><Text style={{ color: c.foregroundMuted, fontSize: 13 }}>{books.length} 本小说 · 本地阅读</Text></View>
-      <Button colors={c} primary onPress={() => { setNotice(""); setImporting(true); }}>导入小说</Button>
+      <Button colors={c} primary disabled={!!opening} onPress={() => { setNotice(""); setImporting(true); }}>导入小说</Button>
     </View>
-    <ErrorMessage error={library.error} colors={c} />
+    <ErrorMessage error={offline.error} colors={c} />
+    {library.error && cached.size > 0
+      ? <Text style={{ color: c.foregroundMuted }}>主机暂不可用，可阅读已缓存的 TXT。联网后自动同步进度。</Text>
+      : <ErrorMessage error={library.error} colors={c} />}
     {library.error && <Button colors={c} onPress={() => { void library.refetch(); }}>重新加载书架</Button>}
     {!!notice && <Text accessibilityLiveRegion="polite" style={{ color: c.foregroundMuted, fontSize: 14 }}>{notice}</Text>}
-    {library.isPending && <Text style={{ color: c.foregroundMuted }}>正在打开书架…</Text>}
-    {latest && !query && <Pressable accessibilityRole="button" accessibilityLabel={`继续阅读 ${latest.title}`} onPress={() => setReading(latest)}
+    {library.isPending && <Text style={{ color: c.foregroundMuted }}>{library.isPaused ? "离线中，仅显示已缓存的书籍" : "正在连接主机…"}</Text>}
+    {latest && !query && <Pressable accessibilityRole="button" accessibilityLabel={`继续阅读 ${latest.title}`} onPress={() => setOpening(latest)}
       style={({ pressed }) => ({ flexDirection: "row", gap: 18, padding: 22, borderRadius: 8, backgroundColor: pressed ? c.surface2 : c.surface1, borderLeftWidth: 4, borderLeftColor: c.accent })}>
       <View style={{ flex: 1, gap: 9 }}><Text style={{ color: c.foregroundMuted, fontSize: 12 }}>接着上次读</Text>
         <Text style={{ color: c.foreground, fontSize: 22, fontFamily: Platform.OS === "android" ? "serif" : "Songti SC" }}>{latest.title}</Text>
-        <Text style={{ color: c.foregroundMuted, fontSize: 13 }}>第 {latest.position.page + 1} / {latest.pageCount} 页 · {percent(latest)}%</Text></View>
+        <Text style={{ color: c.foregroundMuted, fontSize: 13 }}>读至 {percent(latest)}%</Text></View>
       <Text style={{ color: c.accent, fontSize: 24, alignSelf: "center" }}>→</Text>
     </Pressable>}
     {books.length > 0 && <View style={{ flexDirection: "row" }}><Field value={query} onChangeText={setQuery} placeholder="搜索书名或作者" label="搜索书架" colors={c} /></View>}
@@ -74,15 +111,22 @@ function Library({ theme, host, layout }: PluginHostProps) {
       <Button colors={c} onPress={() => setImporting(true)}>选择第一本小说</Button>
     </View>}
     {query && visible.length === 0 && <Text style={{ color: c.foregroundMuted }}>没有匹配的小说，试试其他书名或作者。</Text>}
-    {visible.map(book => <Pressable key={book.id} accessibilityRole="button" accessibilityLabel={`阅读 ${book.title}`} onPress={() => setReading(book)}
+    {visible.map(book => <View key={book.id}><Pressable accessibilityRole="button" accessibilityLabel={`阅读 ${book.title}`} onPress={() => setOpening(book)}
       style={({ pressed }) => ({ flexDirection: "row", gap: 18, paddingVertical: 19, paddingHorizontal: 12, borderBottomWidth: 1, borderColor: c.border, backgroundColor: pressed ? c.surface1 : c.surface0 })}>
       <View style={{ width: 44, minHeight: 62, borderLeftWidth: 3, borderLeftColor: c.accent, backgroundColor: c.surface1, justifyContent: "center", alignItems: "center", borderRadius: 3 }}><Text style={{ color: c.foregroundMuted, fontSize: 11 }}>{book.format}</Text></View>
       <View style={{ flex: 1, gap: 7 }}><Text style={{ color: c.foreground, fontSize: 18, fontWeight: "500" }}>{book.title}</Text>
-        <Text style={{ color: c.foregroundMuted, fontSize: 13 }}>{book.author ? `${book.author} · ` : ""}{book.chapterCount} 章 · {book.pageCount} 页</Text>
-        <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{book.lastReadAt ? `读至 ${percent(book)}%` : "未开始"}{book.format === "TXT" ? ` · ${book.encoding}` : ""}</Text></View>
+        <Text style={{ color: c.foregroundMuted, fontSize: 13 }}>{book.author ? `${book.author} · ` : ""}{book.chapterCount} 章{cached.has(book.id) ? persistent ? " · 已缓存" : " · 本次会话已缓存" : ""}</Text>
+        <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{queue.readTime(book) ? `读至 ${percent(book)}%` : "未开始"}{book.format === "TXT" ? ` · ${book.encoding}` : ""}</Text></View>
       <Text style={{ color: c.foregroundMuted, fontSize: 20, alignSelf: "center" }}>›</Text>
-    </Pressable>)}
-    <Text style={{ color: c.foregroundMuted, fontSize: 12, lineHeight: 20 }}>小说保存在这台主机上。只读取文字，不调用 AI，也不上传到第三方。</Text>
+    </Pressable>
+    {book.format === "TXT" && <Button colors={c} disabled={!!transfer} onPress={() => void toggleCache(book)}>
+      {transfer?.id === book.id ? transfer.label : cached.has(book.id) ? "移除本机缓存" : persistent ? "离线缓存 TXT" : "缓存 TXT（仅本次会话）"}
+    </Button>}
+    {queue.entry(book.id)?.pending && <Text style={{ color: c.foregroundMuted, padding: 6 }}>
+      {queue.entry(book.id)?.conflict ? "进度冲突，请打开书籍选择位置" : "进度待同步"}
+    </Text>}
+    </View>)}
+    <Text style={{ color: c.foregroundMuted, fontSize: 12, lineHeight: 20 }}>书架保存在主机上。缓存后可在本设备离线阅读 TXT，移除缓存不会删除主机上的书。不会上传到第三方。</Text>
   </ScrollView>;
 }
 
@@ -237,140 +281,4 @@ function Importer({ colors: c, compact, hostId, hostLabel, onClose, onImported }
     </View>
     </>}
   </ScrollView>;
-}
-
-function ChapterDirectory({ chapters, page, colors: c, compact, onSelect }: { chapters: { title: string; page: number }[]; page: number; colors: Colors; compact: boolean; onSelect: (page: number) => void }) {
-  const [filter, setFilter] = useState("");
-  const scroll = useRef<ScrollView>(null);
-  const geometry = useRef({ content: 0, viewport: 0, chapter: null as { y: number; height: number } | null, positioned: false });
-  const currentChapter = chapters.find((chapter, index) => page >= chapter.page && page < (chapters[index + 1]?.page ?? Infinity));
-  const revealCurrentChapter = () => {
-    const { content, viewport, chapter, positioned } = geometry.current;
-    if (positioned || !scroll.current || !chapter || viewport <= 0 || content < chapter.y + chapter.height) return;
-    const y = Math.max(0, Math.min(chapter.y - (viewport - chapter.height) / 2, content - viewport));
-    scroll.current.scrollTo({ y, animated: false });
-    geometry.current.positioned = true;
-  };
-  return <View style={{ width: compact ? "100%" : 260, borderRightWidth: compact ? 0 : 1, borderColor: c.border, padding: 14, gap: 12 }}>
-    <Text style={{ color: c.foreground, fontSize: 17, fontWeight: "600" }}>章节目录</Text><View style={{ flexDirection: "row" }}><Field colors={c} label="搜索章节" placeholder="搜索章节" value={filter} onChangeText={value => {
-      geometry.current.positioned = true;
-      setFilter(value);
-    }} /></View>
-    <ScrollView ref={scroll} style={{ flex: 1 }} contentContainerStyle={{ gap: 4 }}
-      onLayout={event => { geometry.current.viewport = event.nativeEvent.layout.height; revealCurrentChapter(); }}
-      onContentSizeChange={(_, height) => { geometry.current.content = height; revealCurrentChapter(); }}>
-      {chapters.filter(chapter => chapter.title.toLowerCase().includes(filter.toLowerCase())).map(chapter => {
-        const current = chapter.page === currentChapter?.page;
-        return <Pressable key={chapter.page} accessibilityRole="button" accessibilityLabel={`跳转章节 ${chapter.title}`} accessibilityState={{ selected: current }} onPress={() => onSelect(chapter.page)}
-          onLayout={current ? event => { geometry.current.chapter = event.nativeEvent.layout; revealCurrentChapter(); } : undefined}
-          style={({ pressed }) => ({ padding: 12, gap: 5, borderRadius: 5, backgroundColor: pressed || current ? c.surface2 : c.surface0 })}>
-          <Text style={{ color: c.foreground, fontSize: 14, lineHeight: 22 }}>{chapter.title}</Text><Text style={{ color: c.foregroundMuted, fontSize: 11 }}>第 {chapter.page + 1} 页</Text>
-        </Pressable>;
-      })}
-    </ScrollView>
-  </View>;
-}
-
-function Reader({ book, initialPreferences, colors: c, compact, onExit }: { book: Book; initialPreferences: Preferences; colors: Colors; compact: boolean; onExit: () => void }) {
-  const getPage = useRpc(readPage);
-  const save = useRpc(savePosition);
-  const savePrefs = useRpc(savePreferences);
-  const [page, setPage] = useState(book.position.page);
-  const [prefs, setPrefs] = useState(initialPreferences);
-  const [toc, setToc] = useState(false);
-  const [settings, setSettings] = useState(false);
-  const [jump, setJump] = useState("");
-  const [saveState, setSaveState] = useState("进度已保存");
-  const [error, setError] = useState<unknown>(null);
-  const position = useRef<Position>({ ...book.position });
-  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  const scroll = useRef<ScrollView>(null);
-  const geometry = useRef({ content: 0, viewport: 0, ready: false });
-  const saver = useRef(save);
-  saver.current = save;
-  const mounted = useRef(true);
-  const revision = useRef(0);
-  const pageData = useQuery({ queryKey: ["novel-page", book.id, page], queryFn: () => getPage({ id: book.id, page }), retry: false });
-  const persist = async () => {
-    clearTimeout(timer.current);
-    const current = ++revision.current;
-    const snapshot = { ...position.current };
-    setSaveState("正在保存…");
-    try { await saver.current({ id: book.id, position: snapshot }); if (mounted.current && current === revision.current) setSaveState("进度已保存"); }
-    catch (err) { if (mounted.current && current === revision.current) { setSaveState("进度保存失败"); setError(err); } }
-  };
-  useEffect(() => {
-    mounted.current = true;
-    void persist();
-    return () => { mounted.current = false; clearTimeout(timer.current); void saver.current({ id: book.id, position: { ...position.current } }).catch(() => {}); };
-  }, []);
-  const go = (next: number) => {
-    if (next < 0 || next >= book.pageCount || !Number.isInteger(next)) return;
-    if (next === page) { position.current.offset = 0; scroll.current?.scrollTo({ y: 0, animated: false }); setToc(false); setError(null); void persist(); return; }
-    clearTimeout(timer.current);
-    position.current = { page: next, offset: 0 };
-    geometry.current = { content: 0, viewport: 0, ready: false };
-    setPage(next); setToc(false); setError(null); void persist();
-  };
-  const restore = () => {
-    const { content, viewport } = geometry.current;
-    if (content > 0 && viewport > 0) {
-      scroll.current?.scrollTo({ y: Math.max(0, content - viewport) * position.current.offset, animated: false });
-      geometry.current.ready = true;
-    }
-  };
-  const updatePrefs = async (next: Preferences) => {
-    const previous = prefs;
-    setPrefs(next); setError(null);
-    try { await savePrefs(next); }
-    catch (err) { setPrefs(previous); setError(err); }
-  };
-  const progress = Math.min(100, Math.round((page + position.current.offset) / book.pageCount * 100));
-  const bodyStyle: TextStyle = { color: c.foreground, fontSize: prefs.fontSize, lineHeight: prefs.fontSize * prefs.lineHeight,
-    fontFamily: prefs.serif ? Platform.OS === "android" ? "serif" : "Songti SC" : undefined };
-  return <View style={{ flex: 1, backgroundColor: c.surface0 }}>
-    <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8, padding: compact ? 12 : 18, borderBottomWidth: 1, borderColor: c.border }}>
-      <Button colors={c} onPress={() => { void persist().then(onExit); }}>书架</Button>
-      <View style={{ flex: 1, minWidth: compact ? 80 : 140, gap: 4 }}><Text numberOfLines={1} style={{ color: c.foreground, fontSize: 16, fontWeight: "600" }}>{book.title}</Text><Text style={{ color: c.foregroundMuted, fontSize: 11 }}>{saveState}</Text></View>
-      <Button colors={c} primary={toc} onPress={() => setToc(!toc)}>目录</Button><Button colors={c} primary={settings} onPress={() => setSettings(!settings)}>排版</Button>
-    </View>
-    {settings && <View style={{ padding: 14, gap: 12, borderBottomWidth: 1, borderColor: c.border, flexDirection: "row", alignItems: "center", flexWrap: "wrap" }}>
-      <Text style={{ color: c.foregroundMuted, fontSize: 13 }}>字号 {prefs.fontSize}</Text><Button colors={c} label="缩小字号" disabled={prefs.fontSize <= 16} onPress={() => { void updatePrefs({ ...prefs, fontSize: prefs.fontSize - 2 }); }}>A−</Button><Button colors={c} label="放大字号" disabled={prefs.fontSize >= 32} onPress={() => { void updatePrefs({ ...prefs, fontSize: prefs.fontSize + 2 }); }}>A＋</Button>
-      <Button colors={c} primary={prefs.serif} onPress={() => { void updatePrefs({ ...prefs, serif: !prefs.serif }); }}>{prefs.serif ? "宋体" : "系统字体"}</Button>
-      <Button colors={c} onPress={() => { void updatePrefs({ ...prefs, lineHeight: prefs.lineHeight === 1.9 ? 2.2 : prefs.lineHeight === 2.2 ? 1.6 : 1.9 }); }}>行距 {prefs.lineHeight}</Button>
-    </View>}
-    {!!error && <View style={{ padding: 12 }}><ErrorMessage error={error} colors={c} /><Button colors={c} onPress={() => { setError(null); if (saveState === "进度保存失败") void persist(); }}>{saveState === "进度保存失败" ? "重试保存进度" : "关闭提示"}</Button></View>}
-    <View style={{ flex: 1, flexDirection: "row", minHeight: 0 }}>
-      {toc && <ChapterDirectory chapters={pageData.data?.chapters ?? []} page={page} colors={c} compact={compact} onSelect={go} />}
-      {!(compact && toc) && <View style={{ flex: 1, minWidth: 0 }}>
-        {pageData.isPending && <Text style={{ color: c.foregroundMuted, padding: 28 }}>正在打开正文…</Text>}
-        {!!pageData.error && <View style={{ padding: 24, gap: 12 }}><ErrorMessage error={pageData.error} colors={c} /><Button colors={c} onPress={() => { void pageData.refetch(); }}>重新加载正文</Button></View>}
-        {pageData.data && <ScrollView key={page} ref={scroll} style={{ flex: 1 }} scrollEventThrottle={120}
-          onLayout={event => { geometry.current.viewport = event.nativeEvent.layout.height; restore(); }}
-          onContentSizeChange={(_, height) => { geometry.current.content = height; restore(); }}
-          onScroll={event => {
-            if (!geometry.current.ready) return;
-            const { contentOffset, contentSize, layoutMeasurement } = event.nativeEvent;
-            const range = contentSize.height - layoutMeasurement.height;
-            const offset = range > 0 ? Math.max(0, Math.min(1, contentOffset.y / range)) : position.current.offset;
-            position.current = { page, offset }; setSaveState("正在保存…"); clearTimeout(timer.current); timer.current = setTimeout(() => { void persist(); }, 650);
-          }} contentContainerStyle={{ paddingHorizontal: compact ? 22 : 48, paddingTop: 35, paddingBottom: 70, width: "100%", maxWidth: 850, alignSelf: "center" }}>
-          <Text style={{ color: c.foregroundMuted, fontSize: 12, marginBottom: 18 }}>第 {page + 1} 页 / 共 {book.pageCount} 页</Text>
-          <Text style={{ ...bodyStyle, fontSize: prefs.fontSize + 6, lineHeight: (prefs.fontSize + 6) * 1.5, fontWeight: "600", marginBottom: 30 }}>{pageData.data.title}</Text>
-          <Text selectable style={bodyStyle}>{book.format === "EPUB" && pageData.data.text.startsWith(pageData.data.title + "\n") ? pageData.data.text.slice(pageData.data.title.length).trimStart() : pageData.data.text}</Text>
-          <View style={{ alignItems: "center", marginTop: 42 }}><Button colors={c} onPress={() => { if (page === book.pageCount - 1) { position.current.offset = 1; void persist(); } else go(page + 1); }}>{page === book.pageCount - 1 ? "全书读完 · 保存进度" : "继续下一页 →"}</Button></View>
-        </ScrollView>}
-      </View>}
-    </View>
-    <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8, padding: compact ? 12 : 16, borderTopWidth: 1, borderColor: c.border }}>
-      <Button colors={c} disabled={page <= 0 || pageData.isPending} onPress={() => go(page - 1)}>上一页</Button>
-      <View style={{ flexDirection: "row", gap: 7, alignItems: "center" }}><Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{page + 1} / {book.pageCount} · {progress}%</Text>
-        {!compact && <><TextInput accessibilityLabel="跳转页码" keyboardType="number-pad" placeholder="页码" placeholderTextColor={c.foregroundMuted} value={jump} onChangeText={setJump}
-          onSubmitEditing={() => { const n = Number(jump); if (Number.isInteger(n) && n >= 1 && n <= book.pageCount) { go(n - 1); setJump(""); } else setError(new Error(`请输入 1 到 ${book.pageCount} 之间的页码。`)); }}
-          style={{ width: 58, padding: 8, color: c.foreground, borderWidth: 1, borderColor: c.border, borderRadius: 5 }} />
-          <Button colors={c} onPress={() => { const n = Number(jump); if (Number.isInteger(n) && n >= 1 && n <= book.pageCount) { go(n - 1); setJump(""); } else setError(new Error(`请输入 1 到 ${book.pageCount} 之间的页码。`)); }}>跳转</Button></>}
-      </View>
-      <Button colors={c} disabled={page >= book.pageCount - 1 || pageData.isPending} onPress={() => go(page + 1)}>下一页</Button>
-    </View>
-  </View>;
 }

@@ -1,7 +1,7 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import * as library from "./server/library";
 import * as uploads from "./server/uploads";
-import { listBooks, browseFiles, importBook, startUpload, appendUpload, finishUpload, cancelUpload, readPage, savePosition, savePreferences } from "./shared/library";
+import { listBooks, browseFiles, importBook, startUpload, appendUpload, finishUpload, cancelUpload, readPage, downloadTxt, savePosition, savePreferences } from "./shared/library";
 
 export default function contribute(server: PluginServerContext) {
   server.handle(listBooks, library.list);
@@ -12,6 +12,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(finishUpload, uploads.finish);
   server.handle(cancelUpload, uploads.cancel);
   server.handle(readPage, library.page);
+  server.handle(downloadTxt, library.txt);
   server.handle(savePosition, library.position);
   server.handle(savePreferences, library.preferences);
   return uploads.dispose;
