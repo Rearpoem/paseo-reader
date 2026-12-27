@@ -3,7 +3,7 @@ import path from "node:path";
 import os from "node:os";
 import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
-import { MAX_BOOK_BYTES, bookSchema, preferencesSchema, type Book, type Position, type Preferences } from "../shared/library";
+import { CHUNK_PAGES, MAX_BOOK_BYTES, bookSchema, preferencesSchema, type Book, type Progress, type Preferences } from "../shared/library";
 import { parseTxt, parseEpub, type ParsedBook } from "./parse";
 
 const dataDir = path.join(process.env.PASEO_HOME || path.join(os.homedir(), ".paseo"), "plugin-data", "novel-reader");
@@ -99,7 +99,7 @@ export async function importBytes(bytes: Buffer, filename: string, encoding: str
   });
 }
 
-export async function page({ id, page: number }: { id: string; page: number }) {
+async function readBook(id: string, number: number) {
   await queue;
   const library = await load();
   const book = library.books.find(book => book.id === id);
@@ -112,16 +112,34 @@ export async function page({ id, page: number }: { id: string; page: number }) {
     if (cache.size >= 3) cache.delete(cache.keys().next().value!);
     cache.set(id, parsed);
   }
+  return { book, parsed };
+}
+
+export async function page({ id, page: number }: { id: string; page: number }) {
+  const { book, parsed } = await readBook(id, number);
   return { book, page: number, ...parsed.pages[number], chapters: parsed.chapters };
 }
 
-export async function position({ id, position }: { id: string; position: Position }) {
+export async function txt({ id, start }: { id: string; start: number }) {
+  const { book, parsed } = await readBook(id, start);
+  if (book.format !== "TXT") throw new Error("目前仅支持缓存 TXT。");
+  return { pages: parsed.pages.slice(start, start + CHUNK_PAGES), chapters: start === 0 ? parsed.chapters : undefined };
+}
+
+export async function position({ id, position, base, syncId }: Progress) {
   return mutate(library => {
     const book = library.books.find(book => book.id === id);
     if (!book) throw new Error("找不到要保存进度的小说。");
     if (position.page >= book.pageCount) throw new Error("阅读位置超出书籍范围。");
-    book.position = position; book.lastReadAt = Date.now();
-    return { ok: true };
+    // An old offline device must not silently overwrite another device's turn.
+    // A retry of the same batch is allowed if the acknowledgement was lost.
+    if (base !== undefined && base !== book.lastReadAt && (!syncId || syncId !== book.syncId)) {
+      return { ok: false, book };
+    }
+    book.position = position;
+    book.syncId = syncId;
+    book.lastReadAt = Math.max(Date.now(), book.lastReadAt + 1);
+    return { ok: true, book };
   });
 }
 
