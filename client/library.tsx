@@ -3,6 +3,7 @@ import { View, Text, Pressable, ScrollView, TextInput, Platform, type TextStyle 
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useRpc, type PluginHostProps, type PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
 import type { PluginTheme } from "@getpaseo/plugin";
+import { searchBook, pageBody, MAX_KEYWORD, SEARCH_BATCH, type ChapterHit } from "../shared/library";
 import { listBooks, browseFiles, importBook, startUpload, appendUpload, finishUpload, cancelUpload, MAX_BOOK_BYTES, UPLOAD_CHUNK_BYTES, readPage, savePosition, savePreferences, type Book, type Preferences, type Position, type Encoding } from "../shared/library";
 import { supportsFileSelection, selectBookFile, type SelectedBookFile, type FileSelection } from "./web";
 
@@ -239,7 +240,62 @@ function Importer({ colors: c, compact, hostId, hostLabel, onClose, onImported }
   </ScrollView>;
 }
 
-function ChapterDirectory({ chapters, page, colors: c, compact, onSelect }: { chapters: { title: string; page: number }[]; page: number; colors: Colors; compact: boolean; onSelect: (page: number) => void }) {
+type Chapters = { title: string; page: number }[];
+type Search = { keyword: string; offset: number };
+
+function BookSearch({ id, chapters, colors: c, search, onChange, onSelect }: {
+  id: string; chapters: Chapters; colors: Colors; search: Search; onChange: (value: Search) => void; onSelect: (hit: ChapterHit) => void;
+}) {
+  const rpc = useRpc(searchBook);
+  const keyword = search.keyword.trim();
+  const [settled, setSettled] = useState(keyword);
+  useEffect(() => {
+    const timer = setTimeout(() => setSettled(keyword), 350);
+    return () => clearTimeout(timer);
+  }, [keyword]);
+  const { offset } = search;
+  const ready = !!keyword && keyword.length <= MAX_KEYWORD && settled === keyword;
+  const result = useQuery({ queryKey: ["novel-search", id, keyword, offset], enabled: ready,
+    queryFn: () => rpc({ id, keyword, offset }), retry: false, staleTime: Infinity, gcTime: 60000 });
+  const data = ready ? result.data : undefined;
+  const mark = { color: c.accentForeground, backgroundColor: c.accent };
+  return <>
+    <View style={{ flexDirection: "row", gap: 8 }}>
+      <Field colors={c} label="搜索全书正文" placeholder="搜索全书正文" value={search.keyword}
+        onChangeText={value => onChange({ keyword: value, offset: 0 })} onSubmit={() => setSettled(keyword)} />
+      {!!search.keyword && <Button colors={c} onPress={() => onChange({ keyword: "", offset: 0 })}>清空</Button>}
+    </View>
+    {keyword.length > MAX_KEYWORD ? <Text style={{ color: c.statusDanger }}>关键词最多 {MAX_KEYWORD} 个字符</Text>
+      : ready && result.error ? <><ErrorMessage error={result.error} colors={c} /><Button colors={c} onPress={() => { void result.refetch(); }}>重试搜索</Button></>
+      : !!keyword && <Text accessibilityLiveRegion="polite" style={{ color: c.foregroundMuted, fontSize: 13 }}>
+        {!data ? "正在搜索…" : !data.chapters ? "正文中没有找到匹配内容" : `共 ${data.chapters} 章 · 出现 ${data.occurrences} 次`}
+      </Text>}
+    <ScrollView key={offset} style={{ flex: 1 }} keyboardShouldPersistTaps="handled">
+      {data?.hits.map(hit => {
+        const title = chapters[hit.chapter]?.title ?? `第 ${hit.chapter + 1} 章`;
+        return <Pressable key={hit.chapter} accessibilityRole="button" accessibilityLabel={`${title}，出现 ${hit.count} 次，前往第 ${hit.page + 1} 页`}
+          onPress={() => onSelect(hit)} style={({ pressed }) => ({ paddingVertical: 13, paddingHorizontal: 6, gap: 6,
+            borderBottomWidth: 1, borderColor: c.border, backgroundColor: pressed ? c.surface1 : c.surface0 })}>
+          <View style={{ flexDirection: "row", gap: 8, alignItems: "center" }}>
+            <Text style={{ flex: 1, color: c.foreground, fontSize: 15, fontWeight: "600" }}>{title}</Text>
+            <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{hit.count} 次</Text>
+          </View>
+          <Text style={{ color: c.foregroundMuted, fontSize: 14, lineHeight: 22 }}>
+            {hit.before.replace(/\s+/g, " ")}<Text style={mark}>{hit.match}</Text>{hit.after.replace(/\s+/g, " ")}
+          </Text>
+          <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>第 {hit.page + 1} 页</Text>
+        </Pressable>;
+      })}
+    </ScrollView>
+    {data && data.chapters > SEARCH_BATCH && <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
+      <Button colors={c} disabled={!offset} onPress={() => onChange({ keyword, offset: offset - SEARCH_BATCH })}>上一组</Button>
+      <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{offset + 1}–{offset + data.hits.length}</Text>
+      <Button colors={c} disabled={offset + SEARCH_BATCH >= data.chapters} onPress={() => onChange({ keyword, offset: offset + SEARCH_BATCH })}>下一组</Button>
+    </View>}
+  </>;
+}
+
+function ChapterDirectory({ chapters, page, colors: c, onSelect }: { chapters: Chapters; page: number; colors: Colors; onSelect: (page: number) => void }) {
   const [filter, setFilter] = useState("");
   const scroll = useRef<ScrollView>(null);
   const geometry = useRef({ content: 0, viewport: 0, chapter: null as { y: number; height: number } | null, positioned: false });
@@ -251,8 +307,8 @@ function ChapterDirectory({ chapters, page, colors: c, compact, onSelect }: { ch
     scroll.current.scrollTo({ y, animated: false });
     geometry.current.positioned = true;
   };
-  return <View style={{ width: compact ? "100%" : 260, borderRightWidth: compact ? 0 : 1, borderColor: c.border, padding: 14, gap: 12 }}>
-    <Text style={{ color: c.foreground, fontSize: 17, fontWeight: "600" }}>章节目录</Text><View style={{ flexDirection: "row" }}><Field colors={c} label="搜索章节" placeholder="搜索章节" value={filter} onChangeText={value => {
+  return <>
+    <View style={{ flexDirection: "row" }}><Field colors={c} label="搜索章节" placeholder="搜索章节名" value={filter} onChangeText={value => {
       geometry.current.positioned = true;
       setFilter(value);
     }} /></View>
@@ -268,7 +324,7 @@ function ChapterDirectory({ chapters, page, colors: c, compact, onSelect }: { ch
         </Pressable>;
       })}
     </ScrollView>
-  </View>;
+  </>;
 }
 
 function Reader({ book, initialPreferences, colors: c, compact, onExit }: { book: Book; initialPreferences: Preferences; colors: Colors; compact: boolean; onExit: () => void }) {
@@ -278,6 +334,11 @@ function Reader({ book, initialPreferences, colors: c, compact, onExit }: { book
   const [page, setPage] = useState(book.position.page);
   const [prefs, setPrefs] = useState(initialPreferences);
   const [toc, setToc] = useState(false);
+  const [searching, setSearching] = useState(false);
+  const [search, setSearch] = useState<Search>({ keyword: "", offset: 0 });
+  const [hit, setHit] = useState<ChapterHit | null>(null);
+  const pendingHit = useRef<ChapterHit | null>(null);
+  const highlight = useRef<Text>(null);
   const [settings, setSettings] = useState(false);
   const [jump, setJump] = useState("");
   const [saveState, setSaveState] = useState("进度已保存");
@@ -304,9 +365,12 @@ function Reader({ book, initialPreferences, colors: c, compact, onExit }: { book
     void persist();
     return () => { mounted.current = false; clearTimeout(timer.current); void saver.current({ id: book.id, position: { ...position.current } }).catch(() => {}); };
   }, []);
-  const go = (next: number) => {
+  const body = pageData.data ? pageBody(book.format, pageData.data) : "";
+  const go = (next: number, target: ChapterHit | null = null) => {
     if (next < 0 || next >= book.pageCount || !Number.isInteger(next)) return;
-    if (next === page) { position.current.offset = 0; scroll.current?.scrollTo({ y: 0, animated: false }); setToc(false); setError(null); void persist(); return; }
+    setHit(target);
+    pendingHit.current = target;
+    if (next === page && !target) { position.current.offset = 0; scroll.current?.scrollTo({ y: 0, animated: false }); setToc(false); setError(null); void persist(); return; }
     clearTimeout(timer.current);
     position.current = { page: next, offset: 0 };
     geometry.current = { content: 0, viewport: 0, ready: false };
@@ -315,7 +379,19 @@ function Reader({ book, initialPreferences, colors: c, compact, onExit }: { book
   const restore = () => {
     const { content, viewport } = geometry.current;
     if (content > 0 && viewport > 0) {
-      scroll.current?.scrollTo({ y: Math.max(0, content - viewport) * position.current.offset, animated: false });
+      const target = pendingHit.current;
+      const range = Math.max(0, content - viewport);
+      if (target && target.page === page && body.length) {
+        pendingHit.current = null;
+        const marker = highlight.current as { scrollIntoView?: (options: { block: string }) => void } | null;
+        if (Platform.OS === "web" && marker?.scrollIntoView) {
+          geometry.current.ready = true;
+          marker.scrollIntoView({ block: "center" });
+          return;
+        }
+        position.current.offset = range ? Math.max(0, Math.min(1, (content * target.start / body.length - viewport / 2) / range)) : 0;
+      }
+      scroll.current?.scrollTo({ y: range * position.current.offset, animated: false });
       geometry.current.ready = true;
     }
   };
@@ -332,7 +408,7 @@ function Reader({ book, initialPreferences, colors: c, compact, onExit }: { book
     <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8, padding: compact ? 12 : 18, borderBottomWidth: 1, borderColor: c.border }}>
       <Button colors={c} onPress={() => { void persist().then(onExit); }}>书架</Button>
       <View style={{ flex: 1, minWidth: compact ? 80 : 140, gap: 4 }}><Text numberOfLines={1} style={{ color: c.foreground, fontSize: 16, fontWeight: "600" }}>{book.title}</Text><Text style={{ color: c.foregroundMuted, fontSize: 11 }}>{saveState}</Text></View>
-      <Button colors={c} primary={toc} onPress={() => setToc(!toc)}>目录</Button><Button colors={c} primary={settings} onPress={() => setSettings(!settings)}>排版</Button>
+      <Button colors={c} primary={toc} onPress={() => { setSearching(false); setToc(!toc); }}>目录</Button><Button colors={c} primary={settings} onPress={() => setSettings(!settings)}>排版</Button>
     </View>
     {settings && <View style={{ padding: 14, gap: 12, borderBottomWidth: 1, borderColor: c.border, flexDirection: "row", alignItems: "center", flexWrap: "wrap" }}>
       <Text style={{ color: c.foregroundMuted, fontSize: 13 }}>字号 {prefs.fontSize}</Text><Button colors={c} label="缩小字号" disabled={prefs.fontSize <= 16} onPress={() => { void updatePrefs({ ...prefs, fontSize: prefs.fontSize - 2 }); }}>A−</Button><Button colors={c} label="放大字号" disabled={prefs.fontSize >= 32} onPress={() => { void updatePrefs({ ...prefs, fontSize: prefs.fontSize + 2 }); }}>A＋</Button>
@@ -341,7 +417,20 @@ function Reader({ book, initialPreferences, colors: c, compact, onExit }: { book
     </View>}
     {!!error && <View style={{ padding: 12 }}><ErrorMessage error={error} colors={c} /><Button colors={c} onPress={() => { setError(null); if (saveState === "进度保存失败") void persist(); }}>{saveState === "进度保存失败" ? "重试保存进度" : "关闭提示"}</Button></View>}
     <View style={{ flex: 1, flexDirection: "row", minHeight: 0 }}>
-      {toc && <ChapterDirectory chapters={pageData.data?.chapters ?? []} page={page} colors={c} compact={compact} onSelect={go} />}
+      {toc && <View style={{ width: compact ? "100%" : 260, borderRightWidth: compact ? 0 : 1, borderColor: c.border, padding: 14, gap: 12 }}>
+        <View style={{ flexDirection: "row", backgroundColor: c.surface1, padding: 3, borderRadius: 7 }}>
+          {["章节目录", "正文搜索"].map((label, i) => {
+            const selected = searching === (i === 1);
+            return <Pressable key={label} accessibilityRole="tab" accessibilityState={{ selected }} onPress={() => setSearching(i === 1)}
+              style={{ flex: 1, paddingVertical: 9, borderRadius: 5, backgroundColor: selected ? c.surface2 : c.surface1 }}>
+              <Text style={{ color: selected ? c.foreground : c.foregroundMuted, fontWeight: selected ? "600" : "400", fontSize: 14, textAlign: "center" }}>{label}</Text>
+            </Pressable>;
+          })}
+        </View>
+        {searching ? <BookSearch id={book.id} chapters={pageData.data?.chapters ?? []} colors={c} search={search}
+          onChange={value => { setSearch(value); setHit(null); }} onSelect={target => go(target.page, target)} />
+          : <ChapterDirectory chapters={pageData.data?.chapters ?? []} page={page} colors={c} onSelect={go} />}
+      </View>}
       {!(compact && toc) && <View style={{ flex: 1, minWidth: 0 }}>
         {pageData.isPending && <Text style={{ color: c.foregroundMuted, padding: 28 }}>正在打开正文…</Text>}
         {!!pageData.error && <View style={{ padding: 24, gap: 12 }}><ErrorMessage error={pageData.error} colors={c} /><Button colors={c} onPress={() => { void pageData.refetch(); }}>重新加载正文</Button></View>}
@@ -357,12 +446,14 @@ function Reader({ book, initialPreferences, colors: c, compact, onExit }: { book
           }} contentContainerStyle={{ paddingHorizontal: compact ? 22 : 48, paddingTop: 35, paddingBottom: 70, width: "100%", maxWidth: 850, alignSelf: "center" }}>
           <Text style={{ color: c.foregroundMuted, fontSize: 12, marginBottom: 18 }}>第 {page + 1} 页 / 共 {book.pageCount} 页</Text>
           <Text style={{ ...bodyStyle, fontSize: prefs.fontSize + 6, lineHeight: (prefs.fontSize + 6) * 1.5, fontWeight: "600", marginBottom: 30 }}>{pageData.data.title}</Text>
-          <Text selectable style={bodyStyle}>{book.format === "EPUB" && pageData.data.text.startsWith(pageData.data.title + "\n") ? pageData.data.text.slice(pageData.data.title.length).trimStart() : pageData.data.text}</Text>
+          <Text selectable style={bodyStyle}>{hit && hit.page === page ? <>
+            {body.slice(0, hit.start)}<Text ref={highlight} style={{ color: c.accentForeground, backgroundColor: c.accent }}>{body.slice(hit.start, hit.start + hit.match.length)}</Text>{body.slice(hit.start + hit.match.length)}
+          </> : body}</Text>
           <View style={{ alignItems: "center", marginTop: 42 }}><Button colors={c} onPress={() => { if (page === book.pageCount - 1) { position.current.offset = 1; void persist(); } else go(page + 1); }}>{page === book.pageCount - 1 ? "全书读完 · 保存进度" : "继续下一页 →"}</Button></View>
         </ScrollView>}
       </View>}
     </View>
-    <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8, padding: compact ? 12 : 16, borderTopWidth: 1, borderColor: c.border }}>
+    {!(compact && toc && searching) && <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8, padding: compact ? 12 : 16, borderTopWidth: 1, borderColor: c.border }}>
       <Button colors={c} disabled={page <= 0 || pageData.isPending} onPress={() => go(page - 1)}>上一页</Button>
       <View style={{ flexDirection: "row", gap: 7, alignItems: "center" }}><Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{page + 1} / {book.pageCount} · {progress}%</Text>
         {!compact && <><TextInput accessibilityLabel="跳转页码" keyboardType="number-pad" placeholder="页码" placeholderTextColor={c.foregroundMuted} value={jump} onChangeText={setJump}
@@ -371,6 +462,6 @@ function Reader({ book, initialPreferences, colors: c, compact, onExit }: { book
           <Button colors={c} onPress={() => { const n = Number(jump); if (Number.isInteger(n) && n >= 1 && n <= book.pageCount) { go(n - 1); setJump(""); } else setError(new Error(`请输入 1 到 ${book.pageCount} 之间的页码。`)); }}>跳转</Button></>}
       </View>
       <Button colors={c} disabled={page >= book.pageCount - 1 || pageData.isPending} onPress={() => go(page + 1)}>下一页</Button>
-    </View>
+    </View>}
   </View>;
 }

@@ -41,5 +41,19 @@ export const cancelUpload = defineRpc({ name: "library.upload.cancel", input: z.
   output: z.object({ ok: z.boolean() }) });
 export const readPage = defineRpc({ name: "library.page", input: z.object({ id: bookId, page: z.number().int().min(0) }),
   output: z.object({ book: bookSchema, title: z.string(), text: z.string(), page: z.number().int(), chapters: z.array(z.object({ title: z.string(), page: z.number().int() })) }) });
+export function pageBody(format: Book["format"], { title, text }: { title: string; text: string }) {
+  return format === "EPUB" && text.startsWith(title + "\n") ? text.slice(title.length).trimStart() : text;
+}
+export const MAX_KEYWORD = 100;
+export const SEARCH_BATCH = 50;
+const chapterHit = z.object({
+  chapter: z.number().int(), count: z.number().int(), page: z.number().int(), start: z.number().int(),
+  before: z.string(), match: z.string(), after: z.string(),
+});
+export type ChapterHit = z.infer<typeof chapterHit>;
+export const searchBook = defineRpc({ name: "library.search",
+  input: z.object({ id: bookId, keyword: z.string().trim().min(1).max(MAX_KEYWORD), offset: z.number().int().nonnegative() }),
+  output: z.object({ chapters: z.number().int(), occurrences: z.number().int(), hits: z.array(chapterHit) }),
+});
 export const savePosition = defineRpc({ name: "library.position", input: z.object({ id: bookId, position: positionSchema }), output: z.object({ ok: z.boolean() }) });
 export const savePreferences = defineRpc({ name: "library.preferences", input: preferencesSchema, output: preferencesSchema });

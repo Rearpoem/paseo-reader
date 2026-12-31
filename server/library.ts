@@ -3,7 +3,7 @@ import path from "node:path";
 import os from "node:os";
 import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
-import { MAX_BOOK_BYTES, bookSchema, preferencesSchema, type Book, type Position, type Preferences } from "../shared/library";
+import { MAX_BOOK_BYTES, SEARCH_BATCH, bookSchema, pageBody, preferencesSchema, type Book, type ChapterHit, type Position, type Preferences } from "../shared/library";
 import { parseTxt, parseEpub, type ParsedBook } from "./parse";
 
 const dataDir = path.join(process.env.PASEO_HOME || path.join(os.homedir(), ".paseo"), "plugin-data", "novel-reader");
@@ -99,12 +99,11 @@ export async function importBytes(bytes: Buffer, filename: string, encoding: str
   });
 }
 
-export async function page({ id, page: number }: { id: string; page: number }) {
+async function openBook(id: string) {
   await queue;
   const library = await load();
   const book = library.books.find(book => book.id === id);
   if (!book) throw new Error("这本小说不在书架里，请返回书架后重新导入。");
-  if (number >= book.pageCount) throw new Error("已经到最后一页了。");
   let parsed = cache.get(id);
   if (!parsed) {
     try { parsed = JSON.parse(await fs.readFile(path.join(dataDir, "books", `${id}.json`), "utf8")) as ParsedBook; }
@@ -112,7 +111,51 @@ export async function page({ id, page: number }: { id: string; page: number }) {
     if (cache.size >= 3) cache.delete(cache.keys().next().value!);
     cache.set(id, parsed);
   }
+  return { book, parsed };
+}
+
+export async function page({ id, page: number }: { id: string; page: number }) {
+  const { book, parsed } = await openBook(id);
+  if (number >= book.pageCount) throw new Error("已经到最后一页了。");
   return { book, page: number, ...parsed.pages[number], chapters: parsed.chapters };
+}
+
+export async function search({ id, keyword, offset }: { id: string; keyword: string; offset: number }) {
+  const { book, parsed } = await openBook(id);
+  const hits: ChapterHit[] = [];
+  let chapters = 0, occurrences = 0;
+  const pattern = new RegExp(keyword.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "giu");
+  for (let chapter = 0; chapter < parsed.chapters.length; chapter++) {
+    const end = parsed.chapters[chapter + 1]?.page ?? parsed.pages.length;
+    let count = 0, skip = 0;
+    let hit: ChapterHit | undefined;
+    for (let page = parsed.chapters[chapter].page; page < end; page++) {
+      if (page && page % 256 === 0) await new Promise<void>(resolve => setImmediate(resolve));
+      const body = pageBody(book.format, parsed.pages[page]);
+      // Look ahead within this chapter, counting a match only on its starting page.
+      const next = page + 1 < end ? pageBody(book.format, parsed.pages[page + 1]) : "";
+      const text = body + next.slice(0, keyword.length + 26);
+      pattern.lastIndex = skip;
+      skip = 0;
+      let found;
+      while ((found = pattern.exec(text)) && found.index < body.length) {
+        if (!count && chapters >= offset && hits.length < SEARCH_BATCH) {
+          const start = found.index;
+          hit = { chapter, page, start, count: 0, match: found[0],
+            before: text.slice(Math.max(0, start - 16), start),
+            after: text.slice(pattern.lastIndex, pattern.lastIndex + 26) };
+        }
+        count++;
+        skip = Math.max(0, pattern.lastIndex - body.length);
+      }
+    }
+    if (count) {
+      chapters++;
+      occurrences += count;
+      if (hit) hits.push({ ...hit, count });
+    }
+  }
+  return { chapters, occurrences, hits };
 }
 
 export async function position({ id, position }: { id: string; position: Position }) {
